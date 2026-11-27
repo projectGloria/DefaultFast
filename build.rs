@@ -28,7 +28,7 @@ fn main() {
     let mut res = winresource::WindowsResource::new();
     res.set_icon(&icon.to_string_lossy())
         .set("ProductName", "DefaultFast")
-        .set("FileDescription", "DefaultFast - set and repair default apps")
+        .set("FileDescription", "DefaultFast")
         .set("InternalName", "DefaultFast.exe")
         .set("OriginalFilename", "DefaultFast.exe")
         .set("ProductVersion", &version)
