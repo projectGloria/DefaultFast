@@ -1,0 +1,6 @@
+id = "DefaultFast"
+name = "DefaultFast"
+version = "0.1.0-beta.9"
+main_exe = "DefaultFast.exe"
+icon = "DefaultFast.ico"
+description = "Portable Windows utility to set and repair default file and protocol associations"
