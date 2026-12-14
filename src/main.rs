@@ -7,6 +7,8 @@
 
 mod actions;
 mod backup;
+mod contextmenu;
+mod contextmenu_ui;
 mod defaults;
 mod discovery;
 mod elevated;
@@ -36,6 +38,7 @@ fn main() {
         Some("--startup-probe") => run_ui(true, None),
         // Opens straight into the health check (handy as a "Repair file associations" shortcut).
         Some("--repair") => run_ui(false, Some("--repair".into())),
+        Some("--menu") => run_ui(false, Some("--menu".into())),
         // `DefaultFast.exe .pdf` opens with the search pre-filled.
         Some(q) if !q.starts_with("--") => run_ui(false, Some(args.join(" "))),
         _ => run_ui(false, None),
@@ -98,6 +101,21 @@ fn diagnose() {
     for i in repair::scan(&reg, &sid, &|p| std::path::Path::new(p).exists(), &shell::expand_env) {
         report.push_str(&format!("  issue {}: {} (admin: {})
 ", i.target, i.title(), repair::needs_machine(&reg, &i).is_some()));
+    }
+    let m0 = std::time::Instant::now();
+    let menu = contextmenu::scan(&reg, &contextmenu::read_manifest, &shell::load_indirect);
+    report.push_str(&format!("context_menu: {} rows in {} ms, classic={:?}\n", menu.entries.len(), m0.elapsed().as_millis(), menu.classic));
+    for e in &menu.entries {
+        report.push_str(&format!(
+            "  [{}] {}{}{} | {} | {} | {}\n",
+            contextmenu::SITUATIONS[e.situation],
+            e.label,
+            if e.hidden { " (hidden)" } else { "" },
+            e.locked.map(|_| " (locked)").unwrap_or_default(),
+            e.source,
+            e.places.join(", "),
+            e.notes.join("; ")
+        ));
     }
     for p in &index.programs {
         report.push_str(&format!("{} | {} | {} | {} targets\n", p.name, p.exe, p.aumid, p.supports.len()));

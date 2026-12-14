@@ -4,6 +4,13 @@ Versions follow the rule in the project brief: minor change -> bump the pre-rele
 medium change -> beta, major change -> next version number. The version lives only in
 `Cargo.toml`.
 
+## 0.1.1-beta.1 — 2026-12-14 — medium
+New "Right-click menu" view (`--menu`): lists Explorer's context-menu items per situation (any
+file, pictures, videos, music, text, documents, archives, other types, folders, folder background,
+desktop, drives), flags items shown twice, and hides/shows them per user (command keys,
+`Shell Extensions\Blocked`, Windows 11 full-menu toggle) with .reg backups, Undo and Restart
+Explorer. `--diagnose` now lists the scanned menu.
+
 ## 0.1.0-beta.9 — 2026-11-23 — minor
 Ignore Windows folder metadata (desktop.ini) throughout the repository.
 

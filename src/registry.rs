@@ -154,6 +154,7 @@ pub fn check_write(hive: Hive, path: &str) -> Result<()> {
                     .is_some()
                 || after("software\\microsoft\\windows\\shell\\associations\\urlassociations\\")
                     .is_some()
+                || menu_write_ok(&p)
         }
         Hive::LocalMachine => after("software\\classes\\.").is_some_and(|ext| !ext.contains('\\')),
         Hive::ClassesRoot => false,
@@ -162,6 +163,28 @@ pub fn check_write(hive: Hive, path: &str) -> Result<()> {
         Ok(())
     } else {
         Err(Error::Forbidden(format!("{hive}\\{path}")))
+    }
+}
+
+/// Right-click menu keys (HKCU only): a command key under a known menu root, the per-user
+/// shell-extension block list, and the Windows 11 classic-menu override.
+fn menu_write_ok(p: &str) -> bool {
+    if p == "software\\microsoft\\windows\\currentversion\\shell extensions\\blocked"
+        || p == "software\\classes\\clsid\\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}"
+        || p == "software\\classes\\clsid\\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}\\inprocserver32"
+    {
+        return true;
+    }
+    let Some(rest) = p.strip_prefix("software\\classes\\") else { return false };
+    let seg: Vec<&str> = rest.split('\\').collect();
+    if seg.iter().any(|s| s.is_empty()) {
+        return false;
+    }
+    match seg.as_slice() {
+        [r, "shell", _] => ["*", "allfilesystemobjects", "directory", "folder", "drive", "desktopbackground"].contains(r),
+        ["directory", "background", "shell", _] => true,
+        ["systemfileassociations", _, "shell", _] => true,
+        _ => false,
     }
 }
 
@@ -709,6 +732,11 @@ mod tests {
             (Hive::CurrentUser, "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\.mp4\\UserChoice"),
             (Hive::CurrentUser, "Software\\Microsoft\\Windows\\Shell\\Associations\\UrlAssociations\\https\\UserChoice"),
             (Hive::LocalMachine, "SOFTWARE\\Classes\\.bat"),
+            (Hive::CurrentUser, "Software\\Classes\\*\\shell\\ANotepad++64"),
+            (Hive::CurrentUser, "Software\\Classes\\Directory\\Background\\shell\\git_shell"),
+            (Hive::CurrentUser, "Software\\Classes\\SystemFileAssociations\\.png\\shell\\edit"),
+            (Hive::CurrentUser, "Software\\Microsoft\\Windows\\CurrentVersion\\Shell Extensions\\Blocked"),
+            (Hive::CurrentUser, "Software\\Classes\\CLSID\\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}\\InprocServer32"),
         ] {
             assert!(check_write(ok.0, ok.1).is_ok(), "{ok:?}");
         }
@@ -719,6 +747,13 @@ mod tests {
             (Hive::LocalMachine, "SOFTWARE\\Classes\\.bat\\ShellNew"),
             (Hive::LocalMachine, "SOFTWARE\\Classes\\batfile"),
             (Hive::ClassesRoot, ".bat"),
+            (Hive::CurrentUser, "Software\\Classes\\*\\shell\\x\\command"),
+            (Hive::CurrentUser, "Software\\Classes\\*\\shell"),
+            (Hive::CurrentUser, "Software\\Classes\\exefile\\shell\\open"),
+            (Hive::CurrentUser, "Software\\Classes\\CLSID\\{11111111-2222-3333-4444-555555555555}"),
+            (Hive::CurrentUser, "Software\\Classes\\CLSID\\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}\\InprocServer32\\x"),
+            (Hive::LocalMachine, "Software\\Microsoft\\Windows\\CurrentVersion\\Shell Extensions\\Blocked"),
+            (Hive::LocalMachine, "SOFTWARE\\Classes\\*\\shell\\ANotepad++64"),
         ] {
             assert!(check_write(bad.0, bad.1).is_err(), "{bad:?}");
         }

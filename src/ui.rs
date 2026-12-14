@@ -234,6 +234,7 @@ enum View {
     Target { target: String, candidates: Vec<Candidate> },
     Repair,
     History,
+    Menu,
 }
 
 pub(crate) struct State {
@@ -410,6 +411,7 @@ pub fn run(probe: bool, query: Option<String>) -> Result<(), slint::PlatformErro
             app.invoke_focus_search();
             match query.as_deref() {
                 Some("--repair") => app.invoke_show_repair(),
+                Some("--menu") => app.invoke_show_menu(),
                 Some(q) => app.invoke_example(q.into()),
                 None => {}
             }
@@ -812,6 +814,14 @@ pub(crate) fn set_view_repair() {
     });
 }
 
+pub(crate) fn set_view_menu() {
+    with_state(|s, app| {
+        s.next_seq();
+        s.view = View::Menu;
+        app.set_view(5);
+    });
+}
+
 pub(crate) fn set_view_history() {
     with_state(|s, app| {
         s.next_seq();
@@ -853,7 +863,14 @@ pub(crate) fn toast(text: &str, kind: i32, undo: bool, settings: bool) {
 
 fn wire_callbacks(app: &AppWindow) {
     app.on_query_edited(|_| {
-        with_state(|s, app| refresh_results(s, app, None));
+        with_state(|s, app| {
+            // The menu view hides the results column: searching leaves it.
+            if matches!(s.view, View::Menu) {
+                s.view = View::Welcome;
+                app.set_view(0);
+            }
+            refresh_results(s, app, None)
+        });
         schedule_preview();
     });
     app.on_example(|q| {

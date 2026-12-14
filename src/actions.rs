@@ -17,6 +17,9 @@ pub enum Action {
     ListHistory,
     Apply { req: Request, settings_uri: String },
     Restore { path: PathBuf, undo: bool },
+    ScanMenu,
+    Menu { changes: Vec<crate::contextmenu::Change>, summary: String },
+    RestartExplorer,
 }
 
 pub enum Outcome {
@@ -25,6 +28,9 @@ pub enum Outcome {
     History(Vec<backup::Entry>),
     Applied { report: Report, app_name: String, settings_uri: String },
     Restored(Result<String, String>),
+    Menu(crate::contextmenu::Scan),
+    MenuChanged { result: Result<String, String>, backup: Option<PathBuf>, scan: crate::contextmenu::Scan },
+    ExplorerRestarted(Result<(), String>),
 }
 
 thread_local! {
@@ -73,7 +79,42 @@ pub fn run(reg: &dyn Registry, action: Action) -> Outcome {
             Outcome::Applied { report, app_name: req.app_name, settings_uri }
         }
         Action::Restore { path, undo } => Outcome::Restored(restore(reg, &path, undo)),
+        Action::ScanMenu => Outcome::Menu(menu_scan(reg)),
+        Action::Menu { changes, summary } => {
+            let (result, backup) = menu(reg, &changes, &summary);
+            Outcome::MenuChanged { result, backup, scan: menu_scan(reg) }
+        }
+        Action::RestartExplorer => Outcome::ExplorerRestarted(crate::contextmenu::restart_explorer()),
     }
+}
+
+fn menu_scan(reg: &dyn Registry) -> crate::contextmenu::Scan {
+    crate::contextmenu::scan(reg, &crate::contextmenu::read_manifest, &shell::load_indirect)
+}
+
+/// Backup, hide/show for the current user, then read back.
+fn menu(reg: &dyn Registry, changes: &[crate::contextmenu::Change], summary: &str) -> (Result<String, String>, Option<PathBuf>) {
+    use crate::contextmenu as cm;
+    let ops = match cm::backup_ops(reg, changes) {
+        Ok(ops) => ops,
+        Err(e) => return (Err(format!("Could not back up the menu settings, so nothing was changed: {e}")), None),
+    };
+    let path = match backup::save(&backup::dir(), &shell::file_stamp(), &shell::timestamp(), summary, &ops) {
+        Ok(p) => p,
+        Err(e) => return (Err(format!("Could not save a backup, so nothing was changed: {e}")), None),
+    };
+    if let Err(e) = cm::apply(reg, changes) {
+        return (Err(format!("Menu change stopped: {e}. Undo restores the previous state.")), Some(path));
+    }
+    crate::shell_notify();
+    let failed = cm::verify(reg, changes);
+    logfile::write(&format!("MENU {summary}: {} change(s), {} not applied", changes.len(), failed.len()));
+    if !failed.is_empty() {
+        return (Err(format!("{} of {} changes didn't stick. Undo restores the previous state.", failed.len(), changes.len())), Some(path));
+    }
+    let needs_restart = changes.iter().any(|c| !matches!(c, cm::Change::Verb { .. }));
+    let tail = if needs_restart { " Open menus pick this up after Explorer restarts." } else { "" };
+    (Ok(format!("{summary}.{tail}")), Some(path))
 }
 
 /// Restores a backup after snapshotting the current state (so the restore is undoable too).
@@ -112,12 +153,26 @@ fn join_targets(t: &[String]) -> String {
 
 pub fn on_reply(reply: crate::worker::Reply) {
     let crate::worker::Reply::Action(outcome) = reply else { return };
-    if matches!(&outcome, Outcome::Applied { .. } | Outcome::Fixed { .. } | Outcome::Restored(_)) {
+    if matches!(&outcome, Outcome::Applied { .. } | Outcome::Fixed { .. } | Outcome::Restored(_) | Outcome::MenuChanged { .. } | Outcome::ExplorerRestarted(_)) {
         MUTATING.with(|busy| busy.set(false));
         if let Some(app) = ui::main_app() { app.set_busy(false); }
     }
     match outcome {
         Outcome::Health(issues) => crate::repair_ui::health_done(issues),
+        Outcome::Menu(scan) => crate::contextmenu_ui::loaded(scan),
+        Outcome::ExplorerRestarted(r) => match r {
+            Ok(()) => ui::toast("Explorer restarted. Right-click menus now show your choices.", 0, false, false),
+            Err(e) => ui::toast(&e, 1, false, false),
+        },
+        Outcome::MenuChanged { result, backup, scan } => {
+            LAST_BACKUP.with(|b| *b.borrow_mut() = backup.clone());
+            match result {
+                Ok(msg) => ui::toast(&msg, 0, backup.is_some(), false),
+                Err(e) => ui::toast(&e, 1, backup.is_some(), false),
+            }
+            crate::contextmenu_ui::loaded(scan);
+            crate::repair_ui::history_changed();
+        }
         Outcome::History(entries) => crate::repair_ui::history_loaded(entries),
         Outcome::Fixed { result, backup } => {
             LAST_BACKUP.with(|b| *b.borrow_mut() = backup.clone());
@@ -161,6 +216,7 @@ pub fn on_reply(reply: crate::worker::Reply) {
                 Err(e) => ui::toast(&format!("Restore stopped: {e}"), 1, false, false),
             }
             LAST_BACKUP.with(|b| *b.borrow_mut() = None);
+            crate::contextmenu_ui::refresh_if_visible();
             crate::repair_ui::run_health();
             ui::refresh_detail();
             crate::repair_ui::history_changed();
@@ -299,6 +355,7 @@ pub fn wire(app: &ui::AppWindow) {
         if let Some(action) = PENDING.with(|p| p.borrow_mut().take()) {
             let status = match &action {
                 Action::Restore { .. } => "Restoring…",
+                Action::RestartExplorer => "Restarting Explorer…",
                 _ => "Applying…",
             };
             submit(action, status);
@@ -311,6 +368,7 @@ pub fn wire(app: &ui::AppWindow) {
         }
     });
     crate::repair_ui::wire(app);
+    crate::contextmenu_ui::wire(app);
 }
 
 /// Backup, per-user fixes, then one UAC prompt for any HKLM defaults, then verification.

@@ -43,6 +43,22 @@ export struct HistoryRow {
     undone: bool,
 }
 
+export struct MenuRow {
+    label: string,
+    detail: string,
+    note: string,
+    shown: bool,
+    locked: string, // reason it can't be hidden; empty = can be toggled
+    kind: int,      // 0 command, 1 shell extension, 2 Windows 11 app package
+    dup: bool,
+}
+
+export struct MenuChip {
+    name: string,
+    count: int,
+    hidden: int,
+}
+
 export global Theme {
     // Accent comes from Rust (HKCU\...\Explorer\Accent\AccentPalette) and updates live.
     in-out property <color> accent-light: #005fb8;
@@ -292,6 +308,58 @@ component SupportItem inherits Rectangle {
     }
 }
 
+component MenuItem inherits Rectangle {
+    in property <MenuRow> data;
+    callback toggled;
+    height: data.note == "" ? 52px : 66px;
+    border-radius: 4px;
+    background: ta.has-hover && data.locked == "" ? Theme.subtle-hover : transparent;
+    accessible-role: checkbox;
+    accessible-checked: data.shown;
+    accessible-label: data.label + (data.shown ? ", shown" : ", hidden") + (data.locked != "" ? ", can't be hidden: " + data.locked : "");
+    accessible-action-default => { if data.locked == "" { root.toggled(); } }
+    ta := TouchArea { enabled: data.locked == ""; clicked => { root.toggled(); } }
+    HorizontalLayout {
+        padding-left: 10px; padding-right: 10px;
+        spacing: 12px;
+        // Toggle switch: on = shown in the menu.
+        VerticalLayout {
+            alignment: center;
+            width: 40px;
+            Rectangle {
+                width: 40px; height: 20px;
+                border-radius: 10px;
+                opacity: data.locked == "" ? 1 : 0.45;
+                background: data.shown ? Theme.accent : Theme.control;
+                border-width: data.shown ? 0px : 1px;
+                border-color: Theme.text-3;
+                Rectangle {
+                    x: data.shown ? parent.width - self.width - 4px : 4px;
+                    y: (parent.height - self.height) / 2;
+                    width: 12px; height: 12px;
+                    border-radius: 6px;
+                    background: data.shown ? Theme.on-accent : Theme.text-2;
+                    animate x { duration: 120ms; easing: ease-out; }
+                }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 1;
+            spacing: 1px;
+            HorizontalLayout {
+                spacing: 6px;
+                Text { text: data.label; font-size: 14px; color: data.shown ? Theme.text : Theme.text-3; overflow: elide; }
+                if data.kind == 2: Text { text: "Windows 11"; font-size: 11px; color: Theme.accent; vertical-alignment: center; }
+                if data.locked != "": Glyph { text: "\u{E72E}"; font-size: 12px; color: Theme.text-3; }
+                Rectangle { horizontal-stretch: 1; }
+            }
+            Text { text: data.locked != "" ? "Can't be hidden: " + data.locked : data.detail; font-size: 12px; color: Theme.text-3; overflow: elide; }
+            if data.note != "": Text { text: data.note; font-size: 12px; color: data.dup ? Theme.warn : Theme.text-2; overflow: elide; }
+        }
+    }
+}
+
 component HandlerItem inherits Rectangle {
     in property <HandlerRow> data;
     in property <bool> selected;
@@ -410,6 +478,11 @@ export component AppWindow inherits Window {
     in property <int> fixable-count;
 
     in property <[HistoryRow]> history;
+    in property <[MenuRow]> menu-rows;
+    in property <[MenuChip]> menu-chips;
+    in property <int> menu-situation;
+    in property <int> menu-classic: -1; // -1 not Windows 11, 0 compact menu, 1 full menu
+    in property <bool> menu-loading;
 
     in property <bool> toast-visible;
     in property <string> toast-text;
@@ -446,6 +519,12 @@ export component AppWindow inherits Window {
     callback fix-issue(int);
     callback fix-all();
     callback show-history();
+    callback show-menu();
+    callback menu-pick(int);
+    callback menu-toggle(int);
+    callback menu-classic-toggle();
+    callback menu-restart-explorer();
+    callback menu-rescan();
     callback undo-last();
     callback restore(int);
     callback open-backups();
@@ -616,10 +695,12 @@ export component AppWindow inherits Window {
                 spacing: 8px;
 
                 // Results column
+                // Collapsed while the right-click menu view is open: it needs the width.
                 Rectangle {
-                    min-width: 240px;
-                    max-width: 340px;
-                    horizontal-stretch: 0.75;
+                    visible: root.view != 5;
+                    min-width: root.view == 5 ? 0px : 240px;
+                    max-width: root.view == 5 ? 0px : 340px;
+                    horizontal-stretch: root.view == 5 ? 0 : 0.75;
                     results-list := ListView {
                         accessible-role: list;
                         accessible-label: "Results";
@@ -917,6 +998,95 @@ export component AppWindow inherits Window {
                             color: Theme.text-3; font-size: 13px; wrap: word-wrap;
                         }
                     }
+
+                    if root.view == 5: VerticalLayout {
+                        padding: 16px;
+                        spacing: 10px;
+                        Header {
+                            title: "Right-click menu";
+                            subtitle: "What Explorer shows when you right-click. Switch off what you don't use: only your account changes, and every change is backed up.";
+                            glyph: "\u{E8A9}";
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            if root.menu-classic >= 0: Btn {
+                                kind: root.menu-classic == 1 ? 1 : 0;
+                                glyph: "\u{E700}";
+                                text: root.menu-classic == 1 ? "Full menu: on" : "Full menu: off";
+                                enabled: !root.busy;
+                                clicked => { root.menu-classic-toggle(); }
+                            }
+                            Btn { glyph: "\u{E72C}"; text: "Restart Explorer"; enabled: !root.busy; clicked => { root.menu-restart-explorer(); } }
+                            Btn { kind: 2; glyph: "\u{E895}"; text: "Rescan"; enabled: !root.menu-loading; clicked => { root.menu-rescan(); } }
+                            Text {
+                                horizontal-stretch: 1;
+                                vertical-alignment: center;
+                                horizontal-alignment: right;
+                                font-size: 12px;
+                                color: Theme.text-3;
+                                overflow: elide;
+                                text: root.menu-loading ? "Reading menu entries…"
+                                    : root.menu-classic == 0 ? "Windows 11 shows most of these under \"Show more options\"."
+                                    : "";
+                            }
+                        }
+                        HorizontalLayout {
+                            vertical-stretch: 1;
+                            spacing: 12px;
+                            // Situations
+                            ListView {
+                                width: 180px;
+                                accessible-role: list;
+                                accessible-label: "Where you right-click";
+                                for c[i] in root.menu-chips: Rectangle {
+                                    height: 40px;
+                                    border-radius: 4px;
+                                    background: i == root.menu-situation ? Theme.subtle-pressed : sit-ta.has-hover ? Theme.subtle-hover : transparent;
+                                    accessible-role: list-item;
+                                    accessible-label: c.name + ", " + c.count + " items, " + c.hidden + " hidden";
+                                    accessible-item-selected: i == root.menu-situation;
+                                    accessible-action-default => { root.menu-pick(i); }
+                                    sit-ta := TouchArea { clicked => { root.menu-pick(i); } }
+                                    if i == root.menu-situation: Rectangle {
+                                        x: 0; y: (parent.height - 16px) / 2;
+                                        width: 3px; height: 16px; border-radius: 2px;
+                                        background: Theme.accent;
+                                    }
+                                    HorizontalLayout {
+                                        padding-left: 12px; padding-right: 8px;
+                                        spacing: 6px;
+                                        Text { text: c.name; font-size: 13px; color: c.count == 0 ? Theme.text-3 : Theme.text; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+                                        Text {
+                                            text: c.hidden > 0 ? c.count - c.hidden + "/" + c.count : c.count;
+                                            font-size: 12px; color: Theme.text-3; vertical-alignment: center;
+                                        }
+                                    }
+                                }
+                            }
+                            Rectangle { width: 1px; background: Theme.stroke; }
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 6px;
+                                ListView {
+                                    vertical-stretch: 1;
+                                    accessible-role: list;
+                                    accessible-label: "Menu items";
+                                    for m[i] in root.menu-rows: MenuItem {
+                                        data: m;
+                                        toggled => { if !root.busy { root.menu-toggle(i); } }
+                                    }
+                                }
+                                if root.menu-rows.length == 0 && !root.menu-loading: Text {
+                                    text: "Nothing extra here: only Explorer's own items show in this place.";
+                                    color: Theme.text-3; font-size: 13px; wrap: word-wrap;
+                                }
+                                Text {
+                                    text: "Cut, Copy, Paste, Rename, Delete, Create shortcut and Properties are built into Explorer and are always shown.";
+                                    color: Theme.text-3; font-size: 12px; wrap: word-wrap;
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
@@ -942,6 +1112,7 @@ export component AppWindow inherits Window {
                     horizontal-stretch: 1;
                     overflow: elide;
                 }
+                Btn { kind: 2; font-size: 12px; height: 26px; glyph: "\u{E8A9}"; text: "Right-click menu"; clicked => { root.show-menu(); } }
                 Btn { kind: 2; font-size: 12px; height: 26px; glyph: "\u{E81C}"; text: "History"; clicked => { root.show-history(); } }
                 Btn { kind: 2; font-size: 12px; height: 26px; glyph: "\u{E946}"; text: "About"; clicked => { root.about-visible = true; } }
             }
