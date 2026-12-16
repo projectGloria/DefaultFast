@@ -335,6 +335,8 @@ pub enum IconSource {
     Extension(String),
     /// Packaged app, via shell:AppsFolder\<AUMID>.
     Aumid(String),
+    /// PE / ICO resource at a specific icon index or negative resource ID.
+    Resource(String, i32),
 }
 
 /// Loads an icon as premultiplied RGBA. Runs on the icon thread (needs COM).
@@ -343,7 +345,78 @@ pub fn load_icon(src: &IconSource, size: u32) -> Option<(u32, u32, Vec<u8>)> {
         IconSource::File(p) => image_factory(p, size).or_else(|| file_info_icon(p, false, size)),
         IconSource::Aumid(id) => image_factory(&format!("shell:AppsFolder\\{id}"), size),
         IconSource::Extension(e) => file_info_icon(e, true, size),
+        IconSource::Resource(p, idx) => extract_resource_icon(p, *idx, size),
     }
+}
+
+fn resolve_icon_path(path: &str) -> String {
+    let expanded = expand_env(path).trim().trim_matches('"').to_owned();
+    if expanded.is_empty() || expanded.contains(['\\', '/']) {
+        return expanded;
+    }
+    let sys = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
+    for dir in [format!("{sys}\\System32"), sys] {
+        let cand = std::path::Path::new(&dir).join(&expanded);
+        if cand.is_file() {
+            return cand.to_string_lossy().into_owned();
+        }
+    }
+    expanded
+}
+
+fn extract_resource_icon(path: &str, index: i32, size: u32) -> Option<(u32, u32, Vec<u8>)> {
+    let resolved = resolve_icon_path(path);
+    if resolved.is_empty() {
+        return None;
+    }
+    if index == 0 {
+        let low = resolved.to_ascii_lowercase();
+        if low.ends_with(".exe") || low.ends_with(".ico") || low.ends_with(".png") {
+            if let Some(px) = image_factory(&resolved, size) {
+                return Some(px);
+            }
+        }
+    }
+    let p = wide(&resolved);
+    let mut hicon = HICON::default();
+    // SAFETY: `p` is NUL-terminated; `hicon` is destroyed immediately after copying pixels.
+    let hr = unsafe { SHDefExtractIconW(PCWSTR(p.as_ptr()), index, 0, Some(&mut hicon), None, size) };
+    if hr.is_ok() && !hicon.is_invalid() {
+        // SAFETY: `hicon` is a valid HICON owned by us.
+        let px = unsafe { icon_pixels(hicon) };
+        let _ = unsafe { DestroyIcon(hicon) };
+        if px.is_some() {
+            return px;
+        }
+    }
+    // Fallback to ExtractIconExW for edge cases.
+    let mut large = HICON::default();
+    let mut small = HICON::default();
+    let want_small = size <= 20;
+    // SAFETY: `p` is NUL-terminated; extracted HICONs are destroyed after copying.
+    let n = unsafe {
+        ExtractIconExW(
+            PCWSTR(p.as_ptr()),
+            index,
+            if want_small { None } else { Some(&mut large) },
+            if want_small { Some(&mut small) } else { None },
+            1,
+        )
+    };
+    let chosen = if want_small { small } else { large };
+    if n > 0 && !chosen.is_invalid() {
+        // SAFETY: `chosen` is a valid HICON owned by us.
+        let px = unsafe { icon_pixels(chosen) };
+        let _ = unsafe { DestroyIcon(chosen) };
+        return px;
+    }
+    if !large.is_invalid() {
+        let _ = unsafe { DestroyIcon(large) };
+    }
+    if !small.is_invalid() {
+        let _ = unsafe { DestroyIcon(small) };
+    }
+    None
 }
 
 fn image_factory(parsing: &str, size: u32) -> Option<(u32, u32, Vec<u8>)> {
@@ -424,6 +497,12 @@ unsafe fn bitmap_pixels(bmp: HBITMAP, premultiplied: bool) -> Option<(u32, u32, 
             let a = p[3] as u16;
             for c in &mut p[..3] {
                 *c = ((*c as u16 * a + 127) / 255) as u8;
+            }
+        } else {
+            // Ensure strictly premultiplied (r,g,b <= a) so Slint's software opacity blending never overflows u8.
+            let a = p[3];
+            for c in &mut p[..3] {
+                *c = (*c).min(a);
             }
         }
     }

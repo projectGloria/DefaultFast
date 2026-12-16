@@ -207,6 +207,7 @@ pub fn on_reply(reply: crate::worker::Reply) {
             }
             let kind = if !done.is_empty() && protected.is_empty() && failed.is_empty() { 0 } else if done.is_empty() && protected.is_empty() { 1 } else { 2 };
             ui::toast(&text, kind, report.backup.is_some(), !protected.is_empty());
+            ui::invalidate_extension_icons();
             ui::refresh_detail();
             crate::repair_ui::history_changed();
         }
@@ -306,6 +307,28 @@ fn set_handler(i: i32) {
     apply_with_confirm(req, settings_uri(registered));
 }
 
+fn set_handler_all(i: i32) {
+    let Some((current_target, cands)) = ui::current_target() else { return };
+    let Some(c) = usize::try_from(i).ok().and_then(|i| cands.get(i)).cloned() else { return };
+    let changes: Vec<(String, String)> = ui::matched_file_types()
+        .into_iter()
+        .filter(|ext| !defaults::SYSTEM_TYPES.contains(&ext.as_str()))
+        .filter_map(|ext| {
+            let pid = ui::prog_id_for_candidate(&c, &ext).or_else(|| {
+                (ext == current_target && !c.prog_id.is_empty()).then(|| c.prog_id.clone())
+            })?;
+            Some((ext, pid))
+        })
+        .collect();
+    if changes.is_empty() {
+        ui::toast(&format!("{} doesn't declare any of the matching file types.", c.name), 2, false, false);
+        return;
+    }
+    let registered = ui::registered_for(&c.exe, &c.aumid);
+    let req = Request { app_name: c.name.clone(), exe: c.exe.clone(), changes };
+    apply_with_confirm(req, settings_uri(registered));
+}
+
 fn browse() {
     let Some((target, _)) = ui::current_target() else { return };
     let owner = crate::window::hwnd();
@@ -331,6 +354,7 @@ pub fn wire(app: &ui::AppWindow) {
     app.on_apply_selected(|| apply_program(false));
     app.on_apply_all(|| apply_program(true));
     app.on_set_handler(set_handler);
+    app.on_set_handler_all(set_handler_all);
     app.on_browse(browse);
     app.on_open_settings(|| {
         let _ = shell::open_uri("ms-settings:defaultapps");

@@ -15,8 +15,10 @@
 //! - Windows 11 classic menu: the well-known empty `InprocServer32` override in HKCU.
 use crate::{
     backup::{self, Op},
+    discovery,
     error::{Error, Result},
     registry::{Hive, Registry, Value},
+    shell::IconSource,
 };
 use std::collections::HashMap;
 
@@ -162,6 +164,9 @@ pub struct Entry {
     pub notes: Vec<String>,
     pub places: Vec<String>,
     pub targets: Vec<Target>,
+    pub icon: Option<IconSource>,
+    pub conditional: bool,
+    sort_key: (u8, u8, u16, String),
     target_hidden: Vec<bool>,
 }
 
@@ -344,6 +349,102 @@ fn place(root: &str) -> String {
     }
 }
 
+/// Parses `"C:\path\app.dll,-12"` or `@%SystemRoot%\system32\shell32.dll,-210` into `(path, index)`.
+pub fn parse_icon_location(raw: &str) -> Option<(String, i32)> {
+    let s = raw.trim().strip_prefix('@').unwrap_or(raw.trim()).trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(rest) = s.strip_prefix('"') {
+        let end_quote = rest.find('"')?;
+        let path = rest[..end_quote].trim();
+        if path.is_empty() {
+            return None;
+        }
+        let after = rest[end_quote + 1..].trim();
+        let idx = after.strip_prefix(',').and_then(|n| n.trim().parse::<i32>().ok()).unwrap_or(0);
+        return Some((path.to_owned(), idx));
+    }
+    if let Some(comma) = s.rfind(',') {
+        if let Ok(idx) = s[comma + 1..].trim().parse::<i32>() {
+            let path = s[..comma].trim();
+            if !path.is_empty() {
+                return Some((path.to_owned(), idx));
+            }
+        }
+    }
+    Some((s.to_owned(), 0))
+}
+
+fn clsid_icon(reg: &dyn Registry, clsid: &str) -> Option<IconSource> {
+    if let Some(raw) = str_value(reg, &format!("{CLASSES}\\CLSID\\{clsid}\\DefaultIcon"), "") {
+        if let Some((path, idx)) = parse_icon_location(&raw) {
+            return Some(IconSource::Resource(path, idx));
+        }
+    }
+    if let Some(dll) = str_value(reg, &format!("{CLASSES}\\CLSID\\{clsid}\\InprocServer32"), "") {
+        let clean = dll.trim().trim_matches('"');
+        let low = clean.to_ascii_lowercase();
+        if !clean.is_empty() && !low.contains("\\windows\\system32\\") && !low.contains("\\windows\\syswow64\\") {
+            return Some(IconSource::File(clean.to_owned()));
+        }
+    }
+    None
+}
+
+fn root_rank(root: &str) -> u16 {
+    let low = root.to_ascii_lowercase();
+    if low.starts_with("systemfileassociations\\") {
+        0
+    } else if matches!(low.as_str(), "directory" | "drive" | "desktopbackground") {
+        1
+    } else if low == "folder" {
+        2
+    } else if low == "*" {
+        3
+    } else {
+        4
+    }
+}
+
+fn primary_verb_rank(verb_low: &str) -> Option<u16> {
+    match verb_low {
+        "open" | "opennew" => Some(1),
+        "opennewtab" => Some(2),
+        "opennewwindow" => Some(3),
+        "explore" => Some(4),
+        "play" => Some(5),
+        "preview" => Some(6),
+        "edit" => Some(7),
+        "print" => Some(8),
+        "runas" => Some(9),
+        "runasuser" => Some(10),
+        "find" => Some(11),
+        "setdesktopwallpaper" => Some(12),
+        _ => None,
+    }
+}
+
+fn builtin_secondary_rank(label_low: &str) -> Option<u16> {
+    match label_low {
+        "open with" => Some(1),
+        "share" => Some(2),
+        "scan with microsoft defender" => Some(3),
+        "give access to" => Some(4),
+        "restore previous versions" => Some(5),
+        "include in library" => Some(6),
+        "pin to start" => Some(7),
+        "pin to taskbar" => Some(8),
+        "cast to device" => Some(9),
+        "always available offline" => Some(10),
+        "encrypt / decrypt (efs)" | "encryption" => Some(11),
+        "copy as path" => Some(12),
+        "send to" => Some(13),
+        "new" => Some(14),
+        _ => None,
+    }
+}
+
 /// One menu item in one place, before rows are grouped.
 struct Raw {
     situations: Vec<usize>,
@@ -356,9 +457,29 @@ struct Raw {
     notes: Vec<String>,
     place: String,
     target: Target,
+    icon: Option<IconSource>,
+    conditional: bool,
+    sort_key: (u8, u8, u16, String),
+}
+
+fn wallpaper_type(reg: &dyn Registry) -> Option<u32> {
+    match reg.get(Hive::CurrentUser, "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Wallpapers", "BackgroundType") {
+        Some(Value::Dword(n)) => Some(n),
+        _ => None,
+    }
+}
+
+fn stickers_enabled(reg: &dyn Registry) -> bool {
+    matches!(
+        reg.get(Hive::LocalMachine, "SOFTWARE\\Microsoft\\PolicyManager\\current\\device\\Stickers", "EnableStickers"),
+        Some(Value::Dword(1))
+    )
 }
 
 fn scan_verbs(reg: &dyn Registry, root: &str, situations: &[usize], out: &mut Vec<Raw>, indirect: &dyn Fn(&str) -> String) {
+    let default_verb = str_value(reg, &format!("{CLASSES}\\{root}\\shell"), "")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
     for verb in union_subkeys(reg, &format!("{CLASSES}\\{root}\\shell")) {
         let low = verb.to_lowercase();
         if low == "printto" {
@@ -383,23 +504,58 @@ fn scan_verbs(reg: &dyn Registry, root: &str, situations: &[usize], out: &mut Ve
                 }
             }
         }
+        let handler_clsid = str_value(reg, &path, "ExplorerCommandHandler").and_then(|c| parse_guid(&c));
         if label.is_empty() {
-            label = str_value(reg, &path, "ExplorerCommandHandler")
-                .and_then(|c| parse_guid(&c))
-                .and_then(|c| clsid_name(reg, &c))
+            label = handler_clsid
+                .as_deref()
+                .and_then(|c| clsid_name(reg, c))
                 .or_else(|| CANONICAL.iter().find(|(k, _)| *k == low).map(|(_, v)| (*v).to_owned()))
                 .unwrap_or_else(|| split_camel(&verb));
         }
         if label.starts_with('.') && !label.contains(' ') {
             label = split_camel(&label);
         }
+        let icon = str_value(reg, &path, "Icon")
+            .and_then(|raw| parse_icon_location(&raw))
+            .map(|(p, idx)| IconSource::Resource(p, idx))
+            .or_else(|| {
+                str_value(reg, &format!("{path}\\command"), "")
+                    .and_then(|cmd| discovery::parse_command_exe(&cmd))
+                    .map(IconSource::File)
+            })
+            .or_else(|| handler_clsid.as_deref().and_then(|c| clsid_icon(reg, c)));
+        let extended = either_has(reg, &path, "Extended");
+        let applies_to = either_has(reg, &path, "AppliesTo");
+        let specialized_dir = root.to_ascii_lowercase().starts_with("systemfileassociations\\directory.");
+        let conditional = extended
+            || applies_to
+            || specialized_dir
+            || (low == "editstickers" && !stickers_enabled(reg))
+            || ((low == ".spotlightlearnmore" || low == ".spotlightnextimage") && wallpaper_type(reg) != Some(3));
+        let position = str_value(reg, &path, "Position").map(|p| p.trim().to_ascii_lowercase());
         let mut notes = Vec::new();
-        if either_has(reg, &path, "Extended") {
+        if extended {
             notes.push("Only with Shift+right-click".to_owned());
         }
-        if either_has(reg, &path, "AppliesTo") {
+        if applies_to {
             notes.push("Only in some cases".to_owned());
         }
+        let label_low = label.to_lowercase();
+        let sort_key = if extended || applies_to || specialized_dir {
+            (5, 0, root_rank(root), label_low)
+        } else if !default_verb.is_empty() && low == default_verb {
+            (0, 0, 0, label_low)
+        } else if let Some(rank) = primary_verb_rank(&low) {
+            (0, 0, rank, label_low)
+        } else if position.as_deref() == Some("top") {
+            (1, 0, root_rank(root), label_low)
+        } else if position.as_deref() == Some("bottom") {
+            (4, 0, root_rank(root), label_low)
+        } else if let Some(rank) = builtin_secondary_rank(&label_low) {
+            (3, 1, rank, label_low)
+        } else {
+            (2, 0, root_rank(root), label_low)
+        };
         let machine = reg.exists(Hive::LocalMachine, &path);
         out.push(Raw {
             situations: situations.to_vec(),
@@ -412,6 +568,9 @@ fn scan_verbs(reg: &dyn Registry, root: &str, situations: &[usize], out: &mut Ve
             notes,
             place: place(root),
             target: Target::Verb { root: root.to_owned(), verb },
+            icon,
+            conditional,
+            sort_key,
         });
     }
 }
@@ -438,6 +597,30 @@ fn scan_handlers(reg: &dyn Registry, root: &str, situations: &[usize], out: &mut
             .or_else(|| clsid_name(reg, &clsid).map(|n| split_camel_if_single(&n)))
             .unwrap_or_else(|| split_camel(&name));
         let (locked, notes) = clsid_flags(&clsid);
+        let name_low = name.to_ascii_lowercase();
+        let conditional = (name_low == "desktopslideshow" && wallpaper_type(reg) != Some(2))
+            || matches!(
+                name_low.as_str(),
+                "workfolders"
+                    | "offline files"
+                    | "encryptionmenu"
+                    | "open with encryptionmenu"
+                    | "enhancedstorageshell"
+                    | "compatibility"
+            )
+            || [
+                "{474C98EE-CF3D-41F5-80E3-4AAB0AB04301}",
+                "{D6791A63-E7E2-4FEE-BF52-5DED8E86E9B8}",
+                "{FBEB8A05-BEEE-4442-804E-409D6C4515E9}",
+            ]
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case(&clsid));
+        let label_low = label.to_lowercase();
+        let sort_key = if let Some(rank) = builtin_secondary_rank(&label_low) {
+            (3, 1, rank, label_low)
+        } else {
+            (3, 0, root_rank(root), label_low)
+        };
         out.push(Raw {
             situations: situations.to_vec(),
             key: format!("c:{clsid}"),
@@ -448,7 +631,10 @@ fn scan_handlers(reg: &dyn Registry, root: &str, situations: &[usize], out: &mut
             locked,
             notes,
             place: place(root),
-            target: Target::Clsid(clsid),
+            target: Target::Clsid(clsid.clone()),
+            icon: clsid_icon(reg, &clsid),
+            conditional,
+            sort_key,
         });
     }
 }
@@ -517,6 +703,31 @@ fn package_label(reg: &dyn Registry, pkg: &str, indirect: &dyn Fn(&str) -> Strin
     split_camel(name.rsplit('.').next().unwrap_or(name))
 }
 
+/// Extracts the first `<Application Id="...">` from an AppxManifest.xml.
+pub fn parse_manifest_app_id(xml: &str) -> Option<String> {
+    for tag in xml.split('<').skip(1) {
+        let tag = tag.split('>').next().unwrap_or_default();
+        let name = tag.split_whitespace().next().unwrap_or_default();
+        if name.eq_ignore_ascii_case("Application") {
+            if let Some(id) = attr(tag, "Id") {
+                if !id.is_empty() {
+                    return Some(id);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn package_family(pkg: &str) -> Option<String> {
+    let parts: Vec<&str> = pkg.split('_').collect();
+    if parts.len() >= 5 {
+        Some(format!("{}_{}", parts[0], parts[parts.len() - 1]))
+    } else {
+        None
+    }
+}
+
 fn scan_packages(reg: &dyn Registry, perceived: &mut Perceived, out: &mut Vec<Raw>, manifest: &dyn Fn(&str, &str) -> Option<String>, indirect: &dyn Fn(&str) -> String) {
     for pkg in reg.subkeys(Hive::CurrentUser, PACKAGES) {
         let root = reg.string(Hive::CurrentUser, &format!("{PACKAGES}\\{pkg}"), "PackageRootFolder").unwrap_or_default();
@@ -526,6 +737,9 @@ fn scan_packages(reg: &dyn Registry, perceived: &mut Perceived, out: &mut Vec<Ra
             continue;
         }
         let label = package_label(reg, &pkg, indirect);
+        let aumid_icon = package_family(&pkg)
+            .zip(parse_manifest_app_id(&xml))
+            .map(|(fam, app_id)| IconSource::Aumid(format!("{fam}!{app_id}")));
         for (ty, clsid) in items {
             if blocked(reg, Hive::LocalMachine, &clsid) {
                 continue;
@@ -540,6 +754,8 @@ fn scan_packages(reg: &dyn Registry, perceived: &mut Perceived, out: &mut Vec<Ra
                 _ => continue,
             };
             let (locked, notes) = clsid_flags(&clsid);
+            let icon = clsid_icon(reg, &clsid).or_else(|| aumid_icon.clone());
+            let sort_key = (1, 1, 0, label.to_lowercase());
             out.push(Raw {
                 situations,
                 key: format!("c:{clsid}"),
@@ -551,6 +767,9 @@ fn scan_packages(reg: &dyn Registry, perceived: &mut Perceived, out: &mut Vec<Ra
                 notes,
                 place: place(&ty),
                 target: Target::Clsid(clsid),
+                icon,
+                conditional: false,
+                sort_key,
             });
         }
     }
@@ -615,11 +834,21 @@ pub fn scan(reg: &dyn Registry, manifest: &dyn Fn(&str, &str) -> Option<String>,
                     notes: Vec::new(),
                     places: Vec::new(),
                     targets: Vec::new(),
+                    icon: r.icon.clone(),
+                    conditional: r.conditional,
+                    sort_key: r.sort_key.clone(),
                     target_hidden: Vec::new(),
                 });
                 entries.len() - 1
             });
             let e = &mut entries[i];
+            e.conditional = e.conditional && r.conditional;
+            if e.icon.is_none() {
+                e.icon = r.icon.clone();
+            }
+            if r.sort_key < e.sort_key {
+                e.sort_key = r.sort_key.clone();
+            }
             if !e.places.contains(&r.place) {
                 e.places.push(r.place.clone());
             }
@@ -659,7 +888,7 @@ pub fn scan(reg: &dyn Registry, manifest: &dyn Fn(&str, &str) -> Option<String>,
             e.notes.push(n);
         }
     }
-    entries.sort_by(|a, b| a.situation.cmp(&b.situation).then_with(|| a.label.to_lowercase().cmp(&b.label.to_lowercase())));
+    entries.sort_by(|a, b| a.situation.cmp(&b.situation).then_with(|| a.sort_key.cmp(&b.sort_key)));
     let classic = (windows_build(reg) >= 22000).then(|| classic_on(reg));
     Scan { entries, classic }
 }
@@ -1023,5 +1252,98 @@ mod tests {
         assert_ne!(essence("Convert video"), essence("Convert video (2)"));
         assert_eq!(split_camel("WindowsTerminal"), "Windows Terminal");
         assert_eq!(split_camel("3D Print"), "3D Print");
+        assert_eq!(parse_icon_location("\"%SystemRoot%\\system32\\shell32.dll\",-210"), Some(("%SystemRoot%\\system32\\shell32.dll".to_owned(), -210)));
+        assert_eq!(parse_icon_location("@C:\\app\\foo.exe"), Some(("C:\\app\\foo.exe".to_owned(), 0)));
+        assert_eq!(parse_manifest_app_id("<Package><Applications><Application Id=\"App\" Executable=\"foo.exe\"/></Applications></Package>").as_deref(), Some("App"));
+    }
+
+    #[test]
+    fn icons_and_explorer_order_for_folders() {
+        let r = MemRegistry::new();
+        r.seed(LM, "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", "CurrentBuild", sz("26100"));
+        // Core verbs
+        r.seed(LM, "Software\\Classes\\Folder\\shell\\open\\command", "", sz("explorer.exe"));
+        r.seed(LM, "Software\\Classes\\Folder\\shell\\opennewtab\\command", "", sz("explorer.exe"));
+        r.seed(LM, "Software\\Classes\\Folder\\shell\\opennewwindow\\command", "", sz("explorer.exe"));
+        r.seed(LM, "Software\\Classes\\Folder\\shell\\opennewprocess", "Extended", sz(""));
+        r.seed(LM, "Software\\Classes\\Folder\\shell\\opennewprocess\\command", "", sz("explorer.exe"));
+        // Static third-party command with Icon
+        r.seed(LM, "Software\\Classes\\Directory\\shell\\Notula", "", sz("Open /w Notula"));
+        r.seed(LM, "Software\\Classes\\Directory\\shell\\Notula", "Icon", sz("C:\\Notula\\notula.exe,0"));
+        r.seed(LM, "Software\\Classes\\Directory\\shell\\Notula\\command", "", sz("\"C:\\Notula\\notula.exe\" \"%1\""));
+        // Built-in extensions
+        r.seed(LM, "Software\\Classes\\Folder\\shellex\\ContextMenuHandlers\\Library Location", "", sz("{3DAD6C5D-2167-4CAE-9914-F99E41C12CFA}"));
+        r.seed(LM, "Software\\Classes\\CLSID\\{3DAD6C5D-2167-4CAE-9914-F99E41C12CFA}", "", sz("Include in library"));
+        r.seed(LM, "Software\\Classes\\AllFilesystemObjects\\shellex\\ContextMenuHandlers\\CopyAsPathMenu", "", sz("{F3D06E7C-1E45-4A26-847E-F9FCDEE59BE0}"));
+        r.seed(LM, "Software\\Classes\\CLSID\\{F3D06E7C-1E45-4A26-847E-F9FCDEE59BE0}", "", sz("Copy as path"));
+        // Packaged Windows 11 item
+        r.seed(CU, &format!("{PACKAGES}\\OpenAI.Codex_1.0_x64__abc"), "DisplayName", sz("ChatGPT"));
+
+        let pkg_manifest = |pkg: &str, _root: &str| -> Option<String> {
+            if pkg.starts_with("OpenAI.Codex") {
+                Some(r#"<Package><Applications><Application Id="App"/></Applications><Extensions><desktop4:Extension Category="windows.fileExplorerContextMenus"><desktop4:FileExplorerContextMenus><desktop5:ItemType Type="Directory"><desktop5:Verb Id="Open" Clsid="12345678-1234-1234-1234-1234567890AB"/></desktop5:ItemType></desktop4:FileExplorerContextMenus></desktop4:Extension></Extensions></Package>"#.into())
+            } else {
+                None
+            }
+        };
+        let s = scan(&r, &pkg_manifest, &indirect);
+        let labels: Vec<&str> = s.entries.iter().filter(|e| e.situation == FOLDERS).map(|e| e.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            vec![
+                "Open",
+                "Open in new tab",
+                "Open in new window",
+                "ChatGPT",
+                "Open /w Notula",
+                "Include in library",
+                "Copy as path",
+                "Open in new process",
+            ]
+        );
+        let notula = find(&s, FOLDERS, "Open /w Notula").unwrap();
+        assert_eq!(notula.icon, Some(IconSource::Resource("C:\\Notula\\notula.exe".into(), 0)));
+        let chatgpt = find(&s, FOLDERS, "ChatGPT").unwrap();
+        assert_eq!(chatgpt.icon, Some(IconSource::Aumid("OpenAI.Codex_abc!App".into())));
+    }
+
+    #[test]
+    fn conditional_items_are_flagged() {
+        let r = MemRegistry::new();
+        r.seed(LM, "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", "CurrentBuild", sz("26100"));
+        r.seed(LM, "Software\\Classes\\DesktopBackground\\shell\\EditStickers\\command", "", sz("x"));
+        r.seed(LM, "Software\\Classes\\DesktopBackground\\shell\\.SpotlightLearnMore\\command", "", sz("x"));
+        r.seed(LM, "Software\\Classes\\DesktopBackground\\shell\\Personalize\\command", "", sz("x"));
+        r.seed(CU, "Software\\Classes\\*\\shell\\VSCode", "Extended", sz(""));
+        r.seed(CU, "Software\\Classes\\*\\shell\\VSCode\\command", "", sz("code.exe"));
+        r.seed(LM, "Software\\Classes\\*\\shell\\UpdateEncryptionSettingsWork", "AppliesTo", sz("System.FileName:=\"*.txt\""));
+        r.seed(LM, "Software\\Classes\\*\\shell\\UpdateEncryptionSettingsWork\\command", "", sz("x"));
+        r.seed(LM, "Software\\Classes\\*\\shellex\\ContextMenuHandlers\\WorkFolders", "", sz("{97D47D56-3777-49FB-8E8F-90D7E30E1A1E}"));
+        r.seed(LM, "Software\\Classes\\CLSID\\{97D47D56-3777-49FB-8E8F-90D7E30E1A1E}", "", sz("Work Folders"));
+        r.seed(LM, "Software\\Classes\\*\\shellex\\ContextMenuHandlers\\Offline Files", "", sz("{474C98EE-CF3D-41F5-80E3-4AAB0AB04301}"));
+        r.seed(LM, "Software\\Classes\\CLSID\\{474C98EE-CF3D-41F5-80E3-4AAB0AB04301}", "", sz("Always available offline"));
+        r.seed(LM, "Software\\Classes\\DesktopBackground\\shellex\\ContextMenuHandlers\\DesktopSlideshow", "", sz("{0BF754AA-C967-445C-AB3D-D8FDA9BAE7EF}"));
+        r.seed(LM, "Software\\Classes\\CLSID\\{0BF754AA-C967-445C-AB3D-D8FDA9BAE7EF}", "", sz("Next desktop background"));
+
+        let s = scan(&r, &manifest, &indirect);
+        assert!(find(&s, DESKTOP, "Edit Stickers").unwrap().conditional);
+        assert!(find(&s, DESKTOP, "Spotlight Learn More").unwrap().conditional);
+        assert!(find(&s, DESKTOP, "Next desktop background").unwrap().conditional);
+        assert!(!find(&s, DESKTOP, "Personalize").unwrap().conditional);
+        assert!(find(&s, FILES, "VSCode").unwrap().conditional);
+        assert!(find(&s, FILES, "Update Encryption Settings Work").unwrap().conditional);
+        assert!(find(&s, FILES, "Work Folders").unwrap().conditional);
+        assert!(find(&s, FILES, "Always available offline").unwrap().conditional);
+
+        // BackgroundType=2 (Slideshow) makes DesktopSlideshow unconditional; BackgroundType=3 makes Spotlight unconditional.
+        r.seed(CU, "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Wallpapers", "BackgroundType", Value::Dword(2));
+        let s2 = scan(&r, &manifest, &indirect);
+        assert!(!find(&s2, DESKTOP, "Next desktop background").unwrap().conditional);
+        assert!(find(&s2, DESKTOP, "Spotlight Learn More").unwrap().conditional);
+
+        r.seed(CU, "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Wallpapers", "BackgroundType", Value::Dword(3));
+        let s3 = scan(&r, &manifest, &indirect);
+        assert!(!find(&s3, DESKTOP, "Spotlight Learn More").unwrap().conditional);
+        assert!(find(&s3, DESKTOP, "Next desktop background").unwrap().conditional);
     }
 }

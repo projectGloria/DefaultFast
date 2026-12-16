@@ -44,7 +44,7 @@ macro_rules! iconic {
         }
     )*};
 }
-iconic!(ResultRow, SupportRow, HandlerRow);
+iconic!(ResultRow, SupportRow, HandlerRow, MenuRow);
 
 /// A Vec-backed model whose rows request their icon the first time Slint asks for the row.
 /// ListView only instantiates visible rows, so only visible rows ever cost an icon load.
@@ -130,6 +130,7 @@ struct Models {
     results: Rc<IconModel<ResultRow>>,
     supports: Rc<IconModel<SupportRow>>,
     handlers: Rc<IconModel<HandlerRow>>,
+    menu_rows: Rc<IconModel<MenuRow>>,
 }
 
 #[derive(Default)]
@@ -142,7 +143,7 @@ struct IconCache {
 }
 
 thread_local! {
-    static MODELS: Models = Models { results: IconModel::new(), supports: IconModel::new(), handlers: IconModel::new() };
+    static MODELS: Models = Models { results: IconModel::new(), supports: IconModel::new(), handlers: IconModel::new(), menu_rows: IconModel::new() };
     static ICONS: RefCell<IconCache> = RefCell::new(IconCache::default());
     static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
     static TIMERS: Timers = Timers::default();
@@ -188,6 +189,7 @@ fn icon_loaded(src: IconSource, w: u32, h: u32, px: Vec<u8>) {
         m.results.icon_arrived(&src, &img);
         m.supports.icon_arrived(&src, &img);
         m.handlers.icon_arrived(&src, &img);
+        m.menu_rows.icon_arrived(&src, &img);
     });
     with_state(|s, app| {
         if s.detail_icon.as_ref() == Some(&src) {
@@ -351,6 +353,7 @@ pub fn run(probe: bool, query: Option<String>) -> Result<(), slint::PlatformErro
         app.set_results(ModelRc::from(m.results.clone()));
         app.set_supports(ModelRc::from(m.supports.clone()));
         app.set_handlers(ModelRc::from(m.handlers.clone()));
+        app.set_menu_rows(ModelRc::from(m.menu_rows.clone()));
     });
 
     // Window chrome: subclass on creation; window events are deferred into the event loop.
@@ -599,6 +602,9 @@ fn refresh_results(s: &mut State, app: &AppWindow, keep: Option<RowRef>) {
         .and_then(|k| refs.iter().position(|r| *r == k))
         .or_else(|| refs.iter().position(|r| *r != RowRef::Header));
     s.rows = refs;
+    if matches!(&s.view, View::Target { target, .. } if !is_protocol(target)) {
+        app.set_matched_file_types(s.results.file_types.len() as i32);
+    }
     MODELS.with(|m| m.results.set(rows));
     set_selected(s, app, sel.map(|i| i as i32).unwrap_or(-1));
 }
@@ -695,6 +701,7 @@ fn open_target(s: &mut State, app: &AppWindow, target: &str) {
     set_detail_icon(s, app, (!proto).then(|| IconSource::Extension(target.to_owned())));
     app.set_current_default("Checking…".into());
     app.set_can_browse(true);
+    app.set_matched_file_types(if proto { 0 } else { s.results.file_types.len() as i32 });
     MODELS.with(|m| m.handlers.set(Vec::new()));
     app.set_handler_selected(0);
     let seq = s.next_seq();
@@ -787,6 +794,63 @@ pub(crate) fn current_target() -> Option<(String, Vec<Candidate>)> {
         _ => None,
     })
     .flatten()
+}
+
+pub(crate) fn matched_file_types() -> Vec<String> {
+    with_state(|s, _| {
+        s.results
+            .file_types
+            .iter()
+            .filter_map(|&(i, _)| s.index.file_types.get(i).map(|t| t.ext.clone()))
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+pub(crate) fn prog_id_for_candidate(c: &Candidate, target: &str) -> Option<String> {
+    with_state(|s, _| {
+        let prog = s.index.programs.iter().find(|p| {
+            (!c.exe.is_empty() && p.exe.eq_ignore_ascii_case(&c.exe))
+                || (!c.aumid.is_empty() && p.aumid == c.aumid)
+        });
+        if let Some(p) = prog {
+            if let Some(sp) = p.supports.iter().find(|sp| sp.target == target) {
+                return Some(sp.prog_id.clone());
+            }
+        }
+        (!c.exe.is_empty()).then(|| crate::defaults::applications_prog_id(&c.exe))
+    })
+    .flatten()
+}
+
+pub(crate) fn set_menu_rows(rows: Vec<(MenuRow, Option<IconSource>)>) {
+    MODELS.with(|m| m.menu_rows.set(rows));
+}
+
+pub(crate) fn invalidate_extension_icons() {
+    ICONS.with(|c| {
+        let mut c = c.borrow_mut();
+        c.images.retain(|k, _| !matches!(k, IconSource::Extension(_)));
+        c.requested.retain(|k| !matches!(k, IconSource::Extension(_)));
+        c.order.retain(|k| !matches!(k, IconSource::Extension(_)));
+    });
+    MODELS.with(|m| {
+        let mut r_rows = m.results.rows.borrow_mut();
+        for (i, (row, src)) in r_rows.iter_mut().enumerate() {
+            if matches!(src, Some(IconSource::Extension(_))) {
+                row.has_icon = false;
+                m.results.notify.row_changed(i);
+            }
+        }
+        drop(r_rows);
+        let mut s_rows = m.supports.rows.borrow_mut();
+        for (i, (row, src)) in s_rows.iter_mut().enumerate() {
+            if matches!(src, Some(IconSource::Extension(_))) {
+                row.has_icon = false;
+                m.supports.notify.row_changed(i);
+            }
+        }
+    });
 }
 
 /// Re-queries whatever detail view is open (after a change).

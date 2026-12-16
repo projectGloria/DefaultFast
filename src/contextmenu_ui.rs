@@ -3,6 +3,7 @@
 use crate::{
     actions::{self, Action},
     contextmenu::{Change, Entry, Kind, Scan, SITUATIONS},
+    shell::IconSource,
     ui::{self, MenuChip, MenuRow},
     worker::Job,
 };
@@ -15,9 +16,9 @@ use std::{
 thread_local! {
     static SCAN: RefCell<Scan> = RefCell::new(Scan::default());
     static SITUATION: Cell<usize> = const { Cell::new(0) };
+    static SHOW_EXTRA: Cell<bool> = const { Cell::new(false) };
     /// Entry index of each visible row.
     static ROWS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
-    static ROW_MODEL: Rc<VecModel<MenuRow>> = Rc::new(VecModel::default());
     static CHIP_MODEL: Rc<VecModel<MenuChip>> = Rc::new(VecModel::default());
 }
 
@@ -45,44 +46,59 @@ fn join_places(p: &[String]) -> String {
     }
 }
 
-fn row(e: &Entry) -> MenuRow {
+fn row(e: &Entry) -> (MenuRow, Option<IconSource>) {
     let mut detail = e.source.clone();
     if !e.places.is_empty() {
         detail.push_str(" · for ");
         detail.push_str(&join_places(&e.places));
     }
-    MenuRow {
-        label: e.label.as_str().into(),
-        detail: detail.into(),
-        note: e.notes.join(" · ").into(),
-        shown: !e.hidden && !e.partly_hidden,
-        locked: e.locked.unwrap_or_default().into(),
-        kind: match e.kind {
-            Kind::Command => 0,
-            Kind::Extension => 1,
-            Kind::Packaged => 2,
+    (
+        MenuRow {
+            label: e.label.as_str().into(),
+            detail: detail.into(),
+            note: e.notes.join(" · ").into(),
+            shown: !e.hidden && !e.partly_hidden,
+            locked: e.locked.unwrap_or_default().into(),
+            kind: match e.kind {
+                Kind::Command => 0,
+                Kind::Extension => 1,
+                Kind::Packaged => 2,
+            },
+            dup: e.notes.iter().any(|n| n.contains("shown twice")),
+            ..Default::default()
         },
-        dup: e.notes.iter().any(|n| n.contains("shown twice")),
-    }
+        e.icon.clone(),
+    )
+}
+
+fn visible(e: &Entry, show_extra: bool) -> bool {
+    show_extra || !e.conditional || e.hidden || e.partly_hidden
 }
 
 fn rebuild() {
     let Some(app) = ui::main_app() else { return };
     let situation = SITUATION.with(Cell::get);
+    let show_extra = SHOW_EXTRA.with(Cell::get);
     SCAN.with(|scan| {
         let scan = scan.borrow();
         let chips: Vec<MenuChip> = SITUATIONS
             .iter()
             .enumerate()
             .map(|(i, name)| {
-                let items = scan.entries.iter().filter(|e| e.situation == i);
+                let items = scan.entries.iter().filter(|e| e.situation == i && visible(e, show_extra));
                 let (count, hidden) = items.fold((0, 0), |(c, h), e| (c + 1, h + i32::from(e.hidden)));
                 MenuChip { name: (*name).into(), count, hidden }
             })
             .collect();
         CHIP_MODEL.with(|m| m.set_vec(chips));
-        let idx: Vec<usize> = scan.entries.iter().enumerate().filter(|(_, e)| e.situation == situation).map(|(i, _)| i).collect();
-        ROW_MODEL.with(|m| m.set_vec(idx.iter().map(|&i| row(&scan.entries[i])).collect::<Vec<_>>()));
+        let idx: Vec<usize> = scan
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.situation == situation && visible(e, show_extra))
+            .map(|(i, _)| i)
+            .collect();
+        ui::set_menu_rows(idx.iter().map(|&i| row(&scan.entries[i])).collect());
         ROWS.with(|r| *r.borrow_mut() = idx);
         app.set_menu_classic(match scan.classic {
             None => -1,
@@ -90,6 +106,7 @@ fn rebuild() {
             Some(true) => 1,
         });
     });
+    app.set_menu_show_extra(show_extra);
     app.set_menu_situation(situation as i32);
 }
 
@@ -147,7 +164,6 @@ fn toggle_classic() {
 }
 
 pub fn wire(app: &ui::AppWindow) {
-    ROW_MODEL.with(|m| app.set_menu_rows(ModelRc::from(m.clone())));
     CHIP_MODEL.with(|m| app.set_menu_chips(ModelRc::from(m.clone())));
     app.on_show_menu(|| {
         ui::set_view_menu();
@@ -164,6 +180,10 @@ pub fn wire(app: &ui::AppWindow) {
     });
     app.on_menu_toggle(toggle);
     app.on_menu_classic_toggle(toggle_classic);
+    app.on_menu_extra_toggle(|| {
+        SHOW_EXTRA.with(|s| s.set(!s.get()));
+        rebuild();
+    });
     app.on_menu_restart_explorer(|| {
         actions::confirm(
             Action::RestartExplorer,

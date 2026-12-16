@@ -2,6 +2,7 @@
 gloriaTools/
 AGENTS.md
 CLAUDE.md
+.claude/settings.local.json
 
 # OS files
 .DS_Store
@@ -91,7 +92,6 @@ compile_commands.json
 
 # Java / Kotlin / Android / Gradle
 .gradle/
-**/build/
 local.properties
 *.class
 *.jar
@@ -103,6 +103,7 @@ coverage/
 .nyc_output/
 
 # --- Repo-specific (kept by Brain) ---
+**/build/
 /dist/
 /installers/
 [Dd]esktop.ini

@@ -51,6 +51,8 @@ export struct MenuRow {
     locked: string, // reason it can't be hidden; empty = can be toggled
     kind: int,      // 0 command, 1 shell extension, 2 Windows 11 app package
     dup: bool,
+    icon: image,
+    has-icon: bool,
 }
 
 export struct MenuChip {
@@ -343,6 +345,16 @@ component MenuItem inherits Rectangle {
                 }
             }
         }
+        Rectangle {
+            width: 24px;
+            opacity: data.shown ? 1 : 0.45;
+            if data.has-icon: Image { source: data.icon; width: 20px; height: 20px; }
+            if !data.has-icon: Glyph {
+                text: data.kind == 2 ? "\u{E71D}" : data.kind == 1 ? "\u{EA86}" : "\u{E756}";
+                font-size: 16px;
+                color: Theme.text-3;
+            }
+        }
         VerticalLayout {
             alignment: center;
             horizontal-stretch: 1;
@@ -363,7 +375,9 @@ component MenuItem inherits Rectangle {
 component HandlerItem inherits Rectangle {
     in property <HandlerRow> data;
     in property <bool> selected;
+    in property <int> bulk-count;
     callback set-default;
+    callback set-all;
     callback clicked;
     height: 52px;
     border-radius: 4px;
@@ -390,6 +404,10 @@ component HandlerItem inherits Rectangle {
                 color: Theme.text-3;
                 overflow: elide;
             }
+        }
+        if root.bulk-count > 1: VerticalLayout {
+            alignment: center;
+            Btn { font-size: 12px; text: "Set all (" + root.bulk-count + ")"; clicked => { root.set-all(); } }
         }
         if data.is-current: HorizontalLayout {
             spacing: 4px;
@@ -470,6 +488,7 @@ export component AppWindow inherits Window {
     in property <string> current-default;
     in property <[HandlerRow]> handlers;
     in-out property <int> handler-selected: 0;
+    in property <int> matched-file-types;
     in property <bool> can-browse: true;
 
     in property <[IssueRow]> issues;
@@ -483,6 +502,7 @@ export component AppWindow inherits Window {
     in property <int> menu-situation;
     in property <int> menu-classic: -1; // -1 not Windows 11, 0 compact menu, 1 full menu
     in property <bool> menu-loading;
+    in property <bool> menu-show-extra;
 
     in property <bool> toast-visible;
     in property <string> toast-text;
@@ -512,6 +532,7 @@ export component AppWindow inherits Window {
     callback apply-all();
     callback add-target(string);
     callback set-handler(int);
+    callback set-handler-all(int);
     callback browse();
     callback open-settings();
     callback show-repair();
@@ -525,6 +546,7 @@ export component AppWindow inherits Window {
     callback menu-classic-toggle();
     callback menu-restart-explorer();
     callback menu-rescan();
+    callback menu-extra-toggle();
     callback undo-last();
     callback restore(int);
     callback open-backups();
@@ -908,8 +930,10 @@ export component AppWindow inherits Window {
                                     for h[i] in root.handlers: HandlerItem {
                                         data: h;
                                         selected: i == root.handler-selected && handler-scope.has-focus;
+                                        bulk-count: root.matched-file-types;
                                         clicked => { root.handler-selected = i; handler-scope.focus(); }
                                         set-default => { root.set-handler(i); }
+                                        set-all => { root.set-handler-all(i); }
                                     }
                                 }
                                 if root.handlers.length == 0: Text {
@@ -1018,6 +1042,12 @@ export component AppWindow inherits Window {
                             }
                             Btn { glyph: "\u{E72C}"; text: "Restart Explorer"; enabled: !root.busy; clicked => { root.menu-restart-explorer(); } }
                             Btn { kind: 2; glyph: "\u{E895}"; text: "Rescan"; enabled: !root.menu-loading; clicked => { root.menu-rescan(); } }
+                            Btn {
+                                kind: root.menu-show-extra ? 1 : 0;
+                                glyph: "\u{E71C}";
+                                text: root.menu-show-extra ? "Extra items: shown" : "Extra items: hidden";
+                                clicked => { root.menu-extra-toggle(); }
+                            }
                             Text {
                                 horizontal-stretch: 1;
                                 vertical-alignment: center;
